@@ -15,9 +15,15 @@ public class DriverStateWarningUI : MonoBehaviour
     [Range(200f, 2000f)] public float warningFrequencyHz = 880f;
     [Range(0.05f, 1f)] public float warningDurationSeconds = 0.28f;
 
+    [Header("Caution Window Reminder")]
+    public Sprite windowReminderSprite;
+
     private string previousDriverState = "Normal";
     private const float WarningRepeatIntervalSeconds = 0.5f;
-    private const int TextRenderScale = 2;
+    private const float WindowReminderDurationSeconds = 3f;
+    private const float EcallNoticeDurationSeconds = 3f;
+    private const float NoticeScale = 1.5f;
+    private const int TextRenderScale = 3;
     private float nextWarningTime;
     private AudioSource audioSource;
     private AudioClip warningClip;
@@ -31,6 +37,17 @@ public class DriverStateWarningUI : MonoBehaviour
     private Sprite noticeOutlineSprite;
     private RectTransform cautionNotice;
     private CanvasGroup cautionNoticeGroup;
+    private GameObject windowReminder;
+    private Image windowReminderIcon;
+    private Image windowReminderBackground;
+    private Text windowReminderText;
+    private float windowReminderBrightness;
+    private float windowReminderUntil = -1f;
+    private bool windowReminderWasCaution;
+    private GameObject ecallSentNotice;
+    private CanvasGroup ecallSentNoticeGroup;
+    private string lastEcallSentEventId;
+    private float ecallSentNoticeUntil = -1f;
 
     private void Awake()
     {
@@ -83,6 +100,8 @@ public class DriverStateWarningUI : MonoBehaviour
         SetActive(emergencyPanel, false);
         CreateAssistNotice();
         StyleCautionNotice();
+        CreateWindowReminder();
+        CreateEcallSentNotice();
         StyleEmergencyNotice();
     }
 
@@ -125,6 +144,8 @@ public class DriverStateWarningUI : MonoBehaviour
             && emergencyController.IsEmergencyActive;
         UpdateAssistNotice(state, emergencyActive);
         UpdateCautionNotice(state == "Caution" && !emergencyActive, emergencyActive || state == "Danger");
+        UpdateWindowReminder(state == "Caution" && !emergencyActive, emergencyActive || state == "Danger");
+        UpdateEcallSentNotice();
         if (previousDriverState == "Caution" && (emergencyActive || state != "Caution"))
         {
             if (audioSource != null)
@@ -189,6 +210,152 @@ public class DriverStateWarningUI : MonoBehaviour
             new Vector2(740f, 148f));
     }
 
+    private void CreateWindowReminder()
+    {
+        Canvas canvas = GetComponentInParent<Canvas>();
+        if (canvas == null || assistNoticeSprite == null) return;
+        Sprite sprite = windowReminderSprite != null ? windowReminderSprite
+            : Resources.Load<Sprite>("Stage1BasicVehicle/window");
+        if (sprite == null)
+        {
+            Debug.LogWarning("Caution window reminder sprite is missing.", this);
+            return;
+        }
+
+        windowReminder = new GameObject("CautionWindowReminder", typeof(RectTransform));
+        windowReminder.transform.SetParent(canvas.transform, false);
+        RectTransform rect = windowReminder.GetComponent<RectTransform>();
+        rect.anchorMin = rect.anchorMax = Vector2.zero;
+        rect.pivot = Vector2.zero;
+        rect.sizeDelta = new Vector2(144f, 144f);
+        rect.anchoredPosition = new Vector2(36f, 36f);
+        windowReminderBackground = CreateNoticeImage(rect, "WindowReminderBackground",
+            rect.sizeDelta, Vector2.zero, new Color(0f, 0f, 0f, 0.28f));
+
+        GameObject iconObject = new GameObject("WindowIcon", typeof(RectTransform), typeof(Image));
+        iconObject.transform.SetParent(rect, false);
+        RectTransform iconRect = iconObject.GetComponent<RectTransform>();
+        iconRect.anchorMin = iconRect.anchorMax = new Vector2(0.5f, 0.5f);
+        iconRect.sizeDelta = new Vector2(128f, 128f);
+        windowReminderIcon = iconObject.GetComponent<Image>();
+        windowReminderIcon.sprite = sprite;
+        windowReminderIcon.preserveAspect = true;
+        windowReminderIcon.raycastTarget = false;
+        windowReminderIcon.color = new Color(0.42f, 0.46f, 0.5f, 0.4f);
+
+        windowReminderText = CreateNoticeText(rect, "WindowOperationText", 28,
+            new Vector2(180f, 0f), new Vector2(180f, 88f), Color.clear);
+        windowReminderText.text = "창문 자동\n개방 중";
+        windowReminderText.fontStyle = FontStyle.Bold;
+        windowReminderText.gameObject.SetActive(false);
+    }
+
+    private void UpdateWindowReminder(bool cautionActive, bool emergencyActive)
+    {
+        if (windowReminder == null) return;
+        if (emergencyActive)
+        {
+            windowReminderUntil = -1f;
+            windowReminderWasCaution = false;
+            windowReminderBrightness = 0f;
+            SetActive(windowReminder, false);
+            return;
+        }
+        SetActive(windowReminder, true);
+        if (!cautionActive)
+        {
+            windowReminderUntil = -1f;
+            windowReminderWasCaution = false;
+        }
+        else if (!windowReminderWasCaution)
+        {
+            // Illuminate once per Caution entry, not on every TCP packet.
+            windowReminderUntil = Time.unscaledTime + WindowReminderDurationSeconds;
+            windowReminderWasCaution = true;
+        }
+
+        // Quick switch-on and a short dimming tail within the three-second interval.
+        float target = cautionActive
+            ? Mathf.Clamp01((windowReminderUntil - Time.unscaledTime) / 0.15f) : 0f;
+        float response = target > windowReminderBrightness ? 12f : 8f;
+        windowReminderBrightness = Mathf.MoveTowards(windowReminderBrightness,
+            target, Time.unscaledDeltaTime * response);
+        windowReminderIcon.color = Color.Lerp(new Color(0.42f, 0.46f, 0.5f, 0.4f),
+            new Color(0.96f, 0.99f, 1f, 1f), windowReminderBrightness);
+        windowReminderBackground.color = Color.Lerp(new Color(0f, 0f, 0f, 0.28f),
+            new Color(0.08f, 0.11f, 0.14f, 0.75f), windowReminderBrightness);
+        // Expand behind the caption only while lit; keep the idle indicator compact.
+        float backgroundWidth = Mathf.Lerp(144f, 360f, windowReminderBrightness);
+        windowReminderBackground.rectTransform.sizeDelta = new Vector2(backgroundWidth, 144f);
+        windowReminderBackground.rectTransform.anchoredPosition =
+            new Vector2((backgroundWidth - 144f) * 0.5f, 0f);
+        windowReminderText.color = new Color(0.96f, 0.99f, 1f, windowReminderBrightness);
+        SetActive(windowReminderText.gameObject, windowReminderBrightness > 0.01f);
+    }
+
+    private void CreateEcallSentNotice()
+    {
+        Canvas canvas = GetComponentInParent<Canvas>();
+        if (canvas == null || assistNoticeSprite == null) return;
+        ecallSentNotice = new GameObject("EcallSentNotice", typeof(RectTransform), typeof(CanvasGroup));
+        ecallSentNotice.transform.SetParent(canvas.transform, false);
+        RectTransform rect = ecallSentNotice.GetComponent<RectTransform>();
+        rect.anchorMin = rect.anchorMax = Vector2.zero;
+        rect.pivot = Vector2.zero;
+        rect.sizeDelta = new Vector2(360f, 144f);
+        rect.anchoredPosition = new Vector2(36f, 36f);
+        CreateNoticeImage(rect, "EcallSentBackground", rect.sizeDelta, Vector2.zero,
+            new Color(0.035f, 0.07f, 0.075f, 0.86f));
+        Color accent = new Color(0.48f, 0.94f, 0.78f);
+        CreateNoticeImage(rect, "EcallCheckBackground", new Vector2(80f, 80f),
+            new Vector2(-108f, 0f), new Color(accent.r, accent.g, accent.b, 0.13f));
+        // Two small UI strips form a check mark; no icon file or effect shader needed.
+        Image shortStroke = CreateNoticeImage(rect, "EcallCheckShort", new Vector2(25f, 7f),
+            new Vector2(-118f, -7f), accent);
+        shortStroke.rectTransform.localRotation = Quaternion.Euler(0f, 0f, -45f);
+        Image longStroke = CreateNoticeImage(rect, "EcallCheckLong", new Vector2(49f, 7f),
+            new Vector2(-96f, 4f), accent);
+        longStroke.rectTransform.localRotation = Quaternion.Euler(0f, 0f, 45f);
+        Text message = CreateNoticeText(rect, "EcallSentMessage", 28, new Vector2(50f, 0f),
+            new Vector2(214f, 88f), new Color(0.96f, 0.99f, 1f));
+        message.text = "e-Call\n전송 완료";
+        message.fontStyle = FontStyle.Bold;
+        ecallSentNoticeGroup = ecallSentNotice.GetComponent<CanvasGroup>();
+        ecallSentNoticeGroup.alpha = 0f;
+        ecallSentNoticeGroup.interactable = false;
+        ecallSentNoticeGroup.blocksRaycasts = false;
+        ecallSentNotice.SetActive(false);
+    }
+
+    private void UpdateEcallSentNotice()
+    {
+        if (ecallSentNotice == null) return;
+        VehicleControlPacket command = tcpBridge == null ? null : tcpBridge.LatestCommand;
+        bool stopped = emergencyController != null
+            && emergencyController.Phase == EmergencyPullOverController.EmergencyPhase.Stopped;
+        bool confirmed = stopped && tcpBridge != null && tcpBridge.IsConnected && command != null
+            && command.ecall_status == "SENT" && !string.IsNullOrEmpty(command.ecall_event_id)
+            && !string.IsNullOrEmpty(command.ecall_msd_id);
+        if (!confirmed)
+        {
+            ecallSentNoticeUntil = -1f;
+            ecallSentNoticeGroup.alpha = 0f;
+            SetActive(ecallSentNotice, false);
+            return;
+        }
+        // Repeated 20Hz packets and duplicate MQTT results must not restart the notice.
+        if (command.ecall_event_id != lastEcallSentEventId)
+        {
+            lastEcallSentEventId = command.ecall_event_id;
+            ecallSentNoticeUntil = Time.unscaledTime + EcallNoticeDurationSeconds;
+        }
+        float target = Mathf.Clamp01((ecallSentNoticeUntil - Time.unscaledTime) / 0.15f);
+        if (target > 0f) SetActive(ecallSentNotice, true);
+        ecallSentNoticeGroup.alpha = Mathf.MoveTowards(ecallSentNoticeGroup.alpha,
+            target, Time.unscaledDeltaTime * 10f);
+        if (ecallSentNoticeGroup.alpha <= 0f) SetActive(ecallSentNotice, false);
+    }
+
     private RectTransform StyleStateNotice(GameObject panel, Text message, string prefix,
         string captionText, Color accent, Color background, Vector2 size)
     {
@@ -205,6 +372,7 @@ public class DriverStateWarningUI : MonoBehaviour
         rect.pivot = new Vector2(0.5f, 0.5f);
         rect.sizeDelta = size;
         rect.anchoredPosition = Vector2.zero;
+        rect.localScale = Vector3.one * NoticeScale;
         Image oldBackground = panel.GetComponent<Image>();
         if (oldBackground != null)
         {
@@ -280,6 +448,7 @@ public class DriverStateWarningUI : MonoBehaviour
         assistNotice.pivot = new Vector2(0.5f, 0.5f);
         assistNotice.sizeDelta = new Vector2(540f, 88f);
         assistNotice.anchoredPosition = new Vector2(0f, 90f);
+        assistNotice.localScale = Vector3.one * NoticeScale;
         assistNoticeGroup = notice.GetComponent<CanvasGroup>();
         assistNoticeGroup.alpha = 0f;
         assistNoticeGroup.interactable = false;
@@ -336,7 +505,7 @@ public class DriverStateWarningUI : MonoBehaviour
         return sprite;
     }
 
-    private void CreateNoticeImage(Transform parent, string objectName, Vector2 size, Vector2 position, Color color,
+    private Image CreateNoticeImage(Transform parent, string objectName, Vector2 size, Vector2 position, Color color,
         bool outline = false)
     {
         GameObject item = new GameObject(objectName, typeof(RectTransform), typeof(Image));
@@ -351,6 +520,7 @@ public class DriverStateWarningUI : MonoBehaviour
         image.fillCenter = !outline;
         image.color = color;
         image.raycastTarget = false;
+        return image;
     }
 
     private Text CreateNoticeText(Transform parent, string objectName, int fontSize, Vector2 position, Vector2 size, Color color)
@@ -397,7 +567,10 @@ public class DriverStateWarningUI : MonoBehaviour
             && assist.IsAuthorized && assist.IsActive;
         bool steering = actualSteering || (available && (assist == null || !assist.GeometryReady)
             && command.steer_correction_active);
-        bool acceleration = available && command.accel_limit_active;
+        // CAN 재생의 가속 제한, 또는 주의 중 운전자 W/Shift+W 를 크루즈 속도로 막는 중
+        bool driverAccelLimited = !emergencyActive && state == "Caution" && vehicle != null
+            && vehicle.DriverAccelLimited;
+        bool acceleration = (available && command.accel_limit_active) || driverAccelLimited;
         bool visible = steering || acceleration;
 
         if (visible)

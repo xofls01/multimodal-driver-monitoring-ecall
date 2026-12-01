@@ -42,6 +42,18 @@ public class BasicWheelVehicleController : MonoBehaviour
     public float remoteCommandTimeoutSeconds = 0.75f;
     [Range(0f, 1f)] public float connectionLostBrakeInput = 0.3f;
 
+    [Header("Driver Keys During Cruise")]
+    // 크루즈(기본 60 km/h) 중 키보드: W 가속, S 감속, Space 브레이크, Shift+W 급가속, A/D 조향.
+    // 키를 놓으면 크루즈가 목표 속도로 되돌립니다. 주의(Caution) 동안은 급가속·차선 이탈을 막습니다.
+    public bool driverKeysDuringCruise = true;
+    [Range(0f, 1f)] public float driverAccelerateThrottle = 0.45f;
+    [Range(0f, 1f)] public float driverBoostThrottle = 1f;
+    public float driverBoostTorqueMultiplier = 1.8f;
+    [Range(0f, 1f)] public float driverDecelerateBrake = 0.2f;
+    [Range(0f, 1f)] public float driverSpaceBrake = 1f;
+    // 주행 중 A/D 는 차선 변경 정도로만 꺾이게 작게 (1 이면 정지 상태처럼 최대로 꺾여 도로를 벗어남)
+    [Range(0.02f, 1f)] public float driverCruiseSteeringScale = 0.07f;
+
     public float CurrentSpeedKph { get; private set; }
     public float CurrentSteeringInput { get; private set; }
     public float CurrentThrottleInput { get; private set; }
@@ -52,6 +64,10 @@ public class BasicWheelVehicleController : MonoBehaviour
     // 비상 정차 도중 운전자가 직접 조작해 주도권을 가져간 상태. 이 동안 TCP 의 cruise/remote 명령이
     // 운전자 조작을 다시 막지 않도록 수동 모드를 유지합니다. R 리셋, M/C 키, 새 Danger 로 끝납니다.
     public bool DriverTakeoverActive { get; private set; }
+    // 주의 상태라서 운전자의 가속(W, Shift+W) 요청을 크루즈 속도로 제한하고 있는 중
+    public bool DriverAccelLimited { get; private set; }
+    // 주의 상태라서 운전자 조향(A/D)에 차선 유지 보정을 거는 중(실제 개입 여부는 cautionLaneAssist.IsActive)
+    public bool DriverLaneAssistAuthorized { get; private set; }
     // 운전자 키보드 입력의 크기(0~1). 비상 제어 중에도 읽기는 계속하므로 개입 여부 판단에 씁니다.
     public float DriverInputMagnitude
     {
@@ -101,6 +117,7 @@ public class BasicWheelVehicleController : MonoBehaviour
     private float throttleInput;
     private float steeringInput;
     private bool handbrakeInput;
+    private bool boostInput;
     private float remoteThrottleInput;
     private float remoteBrakeInput;
     private float remoteSteeringInput;
@@ -167,19 +184,26 @@ public class BasicWheelVehicleController : MonoBehaviour
             && cruiseController != null
             && cruiseController.cruiseEnabled;
         bool remoteCommandFresh = IsRemoteCommandFresh;
+        bool driverKeysInCruise = useCruiseControl && driverKeysDuringCruise;
+        // 주의(Caution)일 때만 운전자 키 조작을 제한한다. 정상일 때는 막지 않는다. Danger 는 비상 제어가 맡는다.
+        bool driverRestricted = driverKeysInCruise && DriverStateIs("Caution");
         float requestedSteering = useEmergencyControl
             ? emergencySteeringInput
             : useRemoteControl && remoteCommandFresh
                 ? remoteSteeringInput
-                : useRemoteControl || useCruiseControl ? 0f : steeringInput;
+                : useRemoteControl ? 0f
+                : useCruiseControl ? (driverKeysInCruise ? steeringInput * driverCruiseSteeringScale : 0f)
+                : steeringInput;
+        DriverLaneAssistAuthorized = driverRestricted;
 
         if (cautionLaneAssist != null)
         {
             UnityTcpVehicleBridge bridge = cautionLaneAssist.bridge;
-            bool laneAssistAuthorized = !useEmergencyControl && useRemoteControl
+            bool laneAssistAuthorized = (!useEmergencyControl && useRemoteControl
                 && remoteCommandFresh && bridge != null
                 && bridge.CurrentDriverState == "Caution"
-                && bridge.LatestCommand != null && bridge.LatestCommand.can_active;
+                && bridge.LatestCommand != null && bridge.LatestCommand.can_active)
+                || driverRestricted;
             // For the two intermittent-warning demos, complete an already
             // started recovery before handing the wheel back. Normal alone
             // never starts an intervention; Danger still owns all controls.
@@ -208,6 +232,7 @@ public class BasicWheelVehicleController : MonoBehaviour
 
         float motorTorque = 0f;
         float brakeTorque = 0f;
+        bool accelLimited = false;
 
         if (useEmergencyControl)
         {
@@ -234,8 +259,30 @@ public class BasicWheelVehicleController : MonoBehaviour
                 brakeTorque = connectionLostBrakeInput * maxBrakeTorque;
             }
         }
+        else if (driverKeysInCruise && handbrakeInput)
+        {
+            // Space: 브레이크 (주의 중에도 감속은 항상 허용)
+            brakeTorque = driverSpaceBrake * maxBrakeTorque;
+        }
+        else if (driverKeysInCruise && throttleInput < 0f)
+        {
+            // S: 감속. 놓으면 크루즈가 목표 속도로 다시 올린다.
+            brakeTorque = driverDecelerateBrake * maxBrakeTorque;
+        }
+        else if (driverKeysInCruise && throttleInput > 0f && !driverRestricted)
+        {
+            // W: 가속, Shift+W: 급가속. 놓으면 크루즈가 목표 속도로 다시 줄인다.
+            if (signedForwardSpeedKph < maxSpeedKph)
+            {
+                motorTorque = boostInput
+                    ? driverBoostThrottle * maxMotorTorque * driverBoostTorqueMultiplier
+                    : driverAccelerateThrottle * maxMotorTorque;
+            }
+        }
         else if (useCruiseControl)
         {
+            // 주의 중 W/Shift+W 는 무시하고 크루즈 속도를 유지한다(가속 제한).
+            accelLimited = driverRestricted && throttleInput > 0f;
             cruiseController.CalculateControl(
                 CurrentSpeedKph,
                 out float cruiseThrottle,
@@ -275,6 +322,7 @@ public class BasicWheelVehicleController : MonoBehaviour
             brakeTorque = rollingResistanceTorque;
         }
 
+        DriverAccelLimited = accelLimited;
         CurrentThrottleInput = Mathf.Clamp01(
             motorTorque == 0f ? 0f : Mathf.Abs(motorTorque) / maxMotorTorque
         );
@@ -337,6 +385,7 @@ public class BasicWheelVehicleController : MonoBehaviour
         throttleInput = (forward ? 1f : 0f) - (backward ? 1f : 0f);
         steeringInput = (right ? 1f : 0f) - (left ? 1f : 0f);
         handbrakeInput = keyboard.spaceKey.isPressed;
+        boostInput = keyboard.leftShiftKey.isPressed || keyboard.rightShiftKey.isPressed;
 #else
         bool forward = Input.GetKey(KeyCode.W) || Input.GetKey(KeyCode.UpArrow);
         bool backward = Input.GetKey(KeyCode.S) || Input.GetKey(KeyCode.DownArrow);
@@ -346,7 +395,18 @@ public class BasicWheelVehicleController : MonoBehaviour
         throttleInput = (forward ? 1f : 0f) - (backward ? 1f : 0f);
         steeringInput = (right ? 1f : 0f) - (left ? 1f : 0f);
         handbrakeInput = Input.GetKey(KeyCode.Space);
+        boostInput = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
 #endif
+    }
+
+    private bool DriverStateIs(string state)
+    {
+        UnityTcpVehicleBridge bridge = cautionLaneAssist != null ? cautionLaneAssist.bridge : null;
+        if (bridge == null)
+        {
+            bridge = GetComponent<UnityTcpVehicleBridge>();
+        }
+        return bridge != null && bridge.IsConnected && bridge.CurrentDriverState == state;
     }
 
     private static bool ResetKeyPressed()

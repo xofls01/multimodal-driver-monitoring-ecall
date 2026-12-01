@@ -26,6 +26,27 @@ Unity가 갓길에 정차하면 e-Call(MSD)을 보낸다. 연구용 프로토타
 3. **Pi** — 카메라와 아두이노(ECG/PPG 펌웨어 `ECG:<n> PPG:<n>` 250 Hz)를 Pi USB에 연결.
    Pi에 `python3-opencv`, `python3-serial`이 있어야 한다. PC에서 `ssh ecall@192.168.0.64`로 한 번 접속해 호스트 키를 등록해 둔다.
 
+## 한 번에 실행 (Windows, 저장소 루트)
+
+```bash
+# Pi 카메라·아두이노로 실시간 (e-Call 브로커도 같은 Pi)
+py -B live_monitor\start_all.py --pi-host 192.168.0.64
+
+# Pi 없이 녹화(N, D3, E4, A_new)를 실시간처럼 재생해서 시험 (e-Call 없음)
+py -B live_monitor\start_all.py --replay E4
+```
+
+`start_all.py`가 아래 "실행"의 두 프로그램을 각각 새 콘솔 창(`Vehicle server`, `Live monitor`)으로 띄운다.
+Unity가 꺼져 있으면 `%USERPROFILE%\My project`를 `BasicDrivingStage1` 씬으로 연다.
+이미 켜져 있으면 그대로 둔다. 그다음 Unity에서 **Play**만 누르면 된다.
+Pi 비밀번호는 `Live monitor` 창에서 입력한다.
+
+- 포트 5001·5002를 이미 쓰고 있으면(먼저 켜 둔 차량 서버·모니터) 아무것도 띄우지 않고 멈춘다.
+  모델이 두 개 돌면 CPU를 나눠 쓰느라 둘 다 느려진다.
+- 콘솔 창은 프로그램이 끝나도 남는다(오류 확인용). 끝낼 때는 모니터 화면에서 `q`를 누르고, 각 창에서 Ctrl+C를 누른 뒤 창을 닫는다.
+- 옵션: `--no-ecall`(Pi가 있어도 e-Call 없이), `--no-unity`, `--unity-project <폴더>`, `--dry-run`(명령만 출력).
+  `--` 뒤의 인수는 `run_live.py`에 그대로 넘긴다. 예: `py -B live_monitor\start_all.py --pi-host 192.168.0.64 -- --no-response-stop 0`
+
 ## 실행 (저장소 루트, 터미널 2개)
 
 ```bash

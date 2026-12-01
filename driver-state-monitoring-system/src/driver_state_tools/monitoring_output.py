@@ -105,7 +105,7 @@ class MonitoringOutput:
         lowered=drop>=limit if drop is not None and limit is not None else None
         if not current:self.head_start=None
         if new_observation:
-            gap=get(self,'last_observed_time') is not None and observed_time-self.last_observed_time>.25+1e-9
+            gap=get(self,'last_observed_time') is not None and observed_time-self.last_observed_time>float(self.config.get('max_observation_gap_seconds',.25))+1e-9
             if lowered is not True or gap:self.head_start=None
             if lowered is True and self.head_start is None:self.head_start=observed_time
         head_duration=(observed_time-self.head_start if lowered else 0.) if lowered is not None else None

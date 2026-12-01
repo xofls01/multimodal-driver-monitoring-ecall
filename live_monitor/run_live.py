@@ -133,6 +133,33 @@ class Recorder:
         self.save_meta(status)
 
 
+# (검출 빈도 키, 유지 시간 키, 원본 유지 시간) — 원본 vision_baseline.json / vision_pipeline.py 의 기본값
+DETECTION_HOLDS = (('phone_detection_fps', 'phone_hold_seconds', 0.8),
+                   ('handheld_detection_fps', 'handheld_hold_seconds', 0.6))
+
+
+def live_detection_holds(config: dict, margin: float) -> dict:
+    """검출 빈도를 줄였을 때, 다음 검출 전에 이전 검출을 잊지 않도록 유지 시간을 늘린다(config 를 고친다).
+
+    휴대폰·손에 든 물건은 연속 2번 검출돼야 확정된다(phone_confirm_frames 등). 유지 시간보다 검출 간격이 길면
+    두 번째 검출 때 첫 번째가 이미 지워져 있어 영영 확정되지 않는다(초당 1번 검출 + 0.8초 유지 = 항상 실패).
+    반환: 바꾼 항목 {키: {original, live}} (session.json 기록용).
+    """
+    changed = {}
+    if not margin or margin <= 0:
+        return changed
+    for fps_key, hold_key, default_hold in DETECTION_HOLDS:
+        fps = config.get(fps_key)
+        if not fps or fps <= 0:
+            continue
+        original = float(config.get(hold_key, default_hold))
+        needed = round(1.0 / float(fps) + float(margin), 2)
+        if needed > original:
+            config[hold_key] = needed
+            changed[hold_key] = dict(original=original, live=needed)
+    return changed
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_argument_group('입력 (둘 중 하나)')
@@ -160,9 +187,13 @@ def build_parser():
                          '프레임)에서는 지속 시간 타이머가 계속 리셋된다. 판정 기준(지속 초)은 바꾸지 않는다')
     ap.add_argument('--phone-fps', type=float, default=1.0,
                     help='휴대폰 검출 빈도(초당, 원본 5). 시간 기준이라 CPU 실시간에서는 매 프레임 960px 검출(약 0.4초)이 '
-                         '돌아 더 느려진다. 결과는 원본대로 0.8초 유지. 0 이면 원본 그대로')
+                         '돌아 더 느려진다. 0 이면 원본 그대로. 검출을 줄이면 유지 시간도 함께 늘린다(--detection-hold-margin)')
     ap.add_argument('--handheld-fps', type=float, default=2.0,
                     help='손에 든 물건 검출 빈도(초당, 원본 3). 0 이면 원본 그대로')
+    ap.add_argument('--detection-hold-margin', type=float, default=0.8,
+                    help='휴대폰·손에 든 물건은 "연속 2번 검출"이어야 확정되고, 검출 결과는 유지 시간(원본 0.8초/0.6초) '
+                         '뒤 잊는다. 검출 빈도를 줄이면 다음 검출 전에 잊어 영영 확정되지 않으므로, 유지 시간을 '
+                         '"검출 간격 + 이 여유(초)" 이상으로 늘린다(실시간은 프레임이 0.4~0.8초씩 늦게 온다). 0 이면 원본 유지 시간')
     ap.add_argument('--no-response-stop', type=float, default=3.0,
                     help='실시간 전용: 눈 감김 경고가 Unity 로 전달된 뒤 이 시간(초) 동안 눈을 뜨지 않으면 Danger(정차). '
                          '원본은 눈 감김만으로 정차하지 않는다. 0 이면 원본 그대로')
@@ -227,6 +258,7 @@ def main(argv=None) -> int:
         if value:
             live_overrides[key] = dict(original=config.get(key, default), live=value)
             config[key] = value
+    live_overrides.update(live_detection_holds(config, args.detection_hold_margin))
     if args.no_response_stop > 0:
         live_overrides['eye_closure_no_response_stop_seconds'] = dict(original='disabled', live=args.no_response_stop)
     # 원본은 보정 표본을 3초까지만 모은다(calibration_max_seconds). 실시간은 초당 판단 수가 적으므로

@@ -241,5 +241,36 @@ class UiTests(unittest.TestCase):
         self.assertFalse([s for s in written if 'ECG' in s or 'PPG' in s], written)
 
 
+class DetectionHoldTests(unittest.TestCase):
+    """검출 빈도를 줄여도 '연속 2번 검출' 확정이 가능하도록 유지 시간이 검출 간격보다 길어야 한다."""
+
+    def test_hold_covers_detection_interval(self):
+        from run_live import live_detection_holds
+        cfg = {'phone_detection_fps': 1.0, 'phone_hold_seconds': 0.8, 'handheld_detection_fps': 2.0}
+        changed = live_detection_holds(cfg, 0.8)
+        self.assertEqual(cfg['phone_hold_seconds'], 1.8)             # 1초 간격 + 여유 0.8
+        self.assertEqual(cfg['handheld_hold_seconds'], 1.3)          # 0.5초 간격 + 여유 0.8 (원본 0.6)
+        self.assertEqual(changed['phone_hold_seconds'], dict(original=0.8, live=1.8))
+
+    def test_no_change_when_original_hold_is_enough_or_margin_off(self):
+        from run_live import live_detection_holds
+        cfg = {'phone_detection_fps': 5.0, 'phone_hold_seconds': 2.0}
+        self.assertEqual(live_detection_holds(cfg, 0.8), {})          # 원본 5회/초면 이미 충분
+        cfg = {'phone_detection_fps': 1.0, 'phone_hold_seconds': 0.8}
+        self.assertEqual(live_detection_holds(cfg, 0), {})            # 여유 0 → 원본 그대로
+        self.assertEqual(cfg['phone_hold_seconds'], 0.8)
+
+    def test_tracker_confirms_at_one_detection_per_second_only_with_longer_hold(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'driver-state-monitoring-system' / 'src'))
+        from driver_state_tools.object_tracking import TemporalBoxTracker
+        box = (100, 100, 140, 180, 0.5)
+        for hold, confirmed in ((0.8, False), (1.8, True)):
+            tracker = TemporalBoxTracker(hold, min_confirmations=2)
+            seen = []
+            for t in (0.0, 1.2, 2.3, 3.5):                            # 실시간: 1초 예약 + 늦게 온 프레임
+                seen.append(bool(tracker.update([box], t).boxes))
+            self.assertEqual(any(seen), confirmed, (hold, seen))
+
+
 if __name__ == '__main__':
     unittest.main()
